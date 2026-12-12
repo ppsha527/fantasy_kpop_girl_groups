@@ -2510,14 +2510,12 @@ async function leaveRoom() {
         if (!el) return;
         renderCardContent(el);
         card.classList.add("show");
-        positionCard(e.clientX, e.clientY);
-    });
-    document.addEventListener("mousemove", e => {
-        if (card.classList.contains("show")) positionCard(e.clientX, e.clientY);
+        const r = el.getBoundingClientRect();
+        positionCard(r.right, r.top);
     });
     document.addEventListener("mouseout", e => {
         const el = e.target.closest('[data-idol-hover="1"]');
-        if (el) card.classList.remove("show");
+        if (el && !el.contains(e.relatedTarget)) card.classList.remove("show");
     });
     // 手機等無滑鼠裝置：點擊時短暫顯示，避免卡片卡住不消失
     document.addEventListener("touchstart", e => {
