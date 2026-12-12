@@ -467,11 +467,11 @@ const BASE_IDOLS = [
 { name:"KANIE", group:"ODD YOUTH", nationality:"韓國", birthYear:"2007", debutYear:"2024", imageUrl:"" },
 { name:"SUMMER", group:"ODD YOUTH", nationality:"韓國", birthYear:"2007", debutYear:"2024", imageUrl:"" },
 { name:"YE EUM", group:"ODD YOUTH", nationality:"韓國", birthYear:"2007", debutYear:"2024", imageUrl:"" },
-{ name:"Park Cho Rong", group:"nk", nationality:"韓國", birthYear:"1991", debutYear:"2011", imageUrl:"" },
-{ name:"Yoon Bo Mi", group:"nk", nationality:"韓國", birthYear:"1993", debutYear:"2011", imageUrl:"" },
-{ name:"Jeong Eun Ji", group:"nk", nationality:"韓國", birthYear:"1993", debutYear:"2011", imageUrl:"" },
-{ name:"Kim Nam Joo", group:"nk", nationality:"韓國", birthYear:"1995", debutYear:"2011", imageUrl:"" },
-{ name:"Oh Ha Young", group:"nk", nationality:"韓國", birthYear:"1996", debutYear:"2011", imageUrl:"" },
+{ name:"Park Cho Rong", group:"Apink", nationality:"韓國", birthYear:"1991", debutYear:"2011", imageUrl:"" },
+{ name:"Yoon Bo Mi", group:"Apink", nationality:"韓國", birthYear:"1993", debutYear:"2011", imageUrl:"" },
+{ name:"Jeong Eun Ji", group:"Apink", nationality:"韓國", birthYear:"1993", debutYear:"2011", imageUrl:"" },
+{ name:"Kim Nam Joo", group:"Apink", nationality:"韓國", birthYear:"1995", debutYear:"2011", imageUrl:"" },
+{ name:"Oh Ha Young", group:"Apink", nationality:"韓國", birthYear:"1996", debutYear:"2011", imageUrl:"" },
 { name:"Irene", group:"Red Velvet", nationality:"韓國", birthYear:"1991", debutYear:"2014", imageUrl:"" },
 { name:"Seulgi", group:"Red Velvet", nationality:"韓國", birthYear:"1994", debutYear:"2014", imageUrl:"" },
 { name:"Wendy", group:"Red Velvet", nationality:"韓國", birthYear:"1994", debutYear:"2014", imageUrl:"" },
@@ -1125,6 +1125,7 @@ function eligibleGroupsForPlayer(playerId, r) {
 }
 
 // 開始選秀當下呼叫，只有輪到自己而且還沒有抽卡結果時才會觸發，避免多個瀏覽器同時搶著寫入
+let groupDrawRetryCount = 0;
 async function generateGroupDraw() {
     if (groupDrawRequestInFlight) return;
     groupDrawRequestInFlight = true;
@@ -1142,6 +1143,15 @@ async function generateGroupDraw() {
             const groups = sampleRandom(pool, count);
             t.update(ref, { currentGroupDraw: { forPlayerId: clientId, groups }, lastActivity: Date.now() });
         });
+        groupDrawRetryCount = 0;
+    } catch (e) {
+        // 交易失敗（例如同時寫入衝突）時自動重試，避免畫面一直停在「正在抽選團體…」
+        if (groupDrawRetryCount < 5) {
+            groupDrawRetryCount++;
+            setTimeout(() => { if (room && room.status === "playing" && !room.currentGroupDraw) generateGroupDraw(); }, 1500);
+        } else {
+            console.warn("產生抽團結果失敗", e);
+        }
     } finally {
         groupDrawRequestInFlight = false;
     }
@@ -1159,8 +1169,11 @@ async function rerollGroupCard(index) {
         if (!me || (me.rerollsLeft || 0) <= 0) return;
         const pool = eligibleGroupsForPlayer(clientId, r);
         if (pool.length === 0) return;
-        // 重抽允許抽到已經出現過的團體（含目前另外兩張卡），不做去重
-        const newGroup = pool[Math.floor(Math.random() * pool.length)];
+        // 重抽不抽到目前另外兩張卡已顯示的團體（可抽到先前輪次出現過的團體），避免同一畫面出現重複卡片
+        const othersShown = r.currentGroupDraw.groups.filter((g, i) => i !== index);
+        const filtered = pool.filter(g => !othersShown.includes(g));
+        const drawPool = filtered.length > 0 ? filtered : pool;
+        const newGroup = drawPool[Math.floor(Math.random() * drawPool.length)];
         const groups = r.currentGroupDraw.groups.slice();
         groups[index] = newGroup;
         const players = r.players.map(p => p.id === clientId ? { ...p, rerollsLeft: (p.rerollsLeft || 0) - 1 } : p);
