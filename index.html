@@ -186,6 +186,7 @@ table.editor input { width: 100%; padding: 6px 8px; font-size: 13px; }
 <!-- Firebase compat SDK：作為免架站的雲端同步後端 -->
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-auth-compat.js"></script>
 <script>
 // ==========================================================================
 // 這個版本改成「線上房間」架構：
@@ -216,7 +217,47 @@ function genRoomCode() {
     return s;
 }
 
-const clientId = getClientId();
+function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+function safeImageUrl(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw)) return raw;
+    try {
+        const url = new URL(raw, location.href);
+        return (url.protocol === "https:" || url.protocol === "http:") ? url.href : "";
+    } catch { return ""; }
+}
+function firebaseErrorHint(e) {
+    const code = e && e.code ? String(e.code) : "";
+    const msg = e && e.message ? String(e.message) : String(e || "未知錯誤");
+    if (code.includes("not-found") || /database \(default\) does not exist|NOT_FOUND/i.test(msg)) {
+        return "Firestore 資料庫尚未建立。請到 Firebase Console → 專案 fgg1-b87d9 → Firestore Database → 建立資料庫，完成後再重新整理。";
+    }
+    if (code.includes("permission-denied") || /Missing or insufficient permissions/i.test(msg)) {
+        return "Firestore 安全性規則拒絕存取。請確認已啟用匿名登入，並套用隨附的 firestore.rules。";
+    }
+    if (code.includes("operation-not-allowed") || /anonymous.*disabled|operation.*not.*allowed/i.test(msg)) {
+        return "Firebase 匿名登入尚未啟用。請到 Authentication → Sign-in method → 啟用 Anonymous。";
+    }
+    if (code.includes("unavailable") || /network|offline|failed to fetch/i.test(msg)) {
+        return "目前連不到 Firebase，請檢查網路後再試一次。";
+    }
+    return msg;
+}
+function reportAsyncError(e, prefix = "操作失敗") {
+    console.error(e);
+    const hint = firebaseErrorHint(e);
+    setConnStatus("err", `⚠️ ${prefix}：${hint}`);
+    alert(`${prefix}：${hint}`);
+}
+window.addEventListener("unhandledrejection", event => {
+    // 避免 Firestore 寫入失敗時畫面完全沒反應
+    reportAsyncError(event.reason, "操作失敗");
+});
+
+let clientId = getClientId();
 let db = null;
 let roomCode = new URLSearchParams(location.search).get("room");
 let room = null;           // 目前房間資料（本地鏡像，來自 Firestore onSnapshot）
@@ -556,16 +597,29 @@ function initFirebase(config) {
     if (!firebase.apps.length) firebase.initializeApp(config);
     db = firebase.firestore();
 }
-function tryStartFirebase() {
+async function tryStartFirebase() {
     const cfg = loadFirebaseConfig();
     if (!cfg) { render(); return; }
     try {
         initFirebase(cfg);
+        setConnStatus("", "⏳ 正在連接雲端資料庫…");
+        render();
+        // 使用匿名登入，讓 Firestore Rules 可以要求 request.auth != null，避免資料庫完全公開。
+        const cred = await firebase.auth().signInAnonymously();
+        if (cred && cred.user && cred.user.uid) {
+            clientId = cred.user.uid;
+            localStorage.setItem(LS_CLIENT, clientId);
+        }
+        // 真正讀一次 Firestore，確認資料庫存在且規則允許；不能只因 initializeApp 成功就宣稱已連線。
+        await Promise.race([
+            db.collection("kpopDraftRooms").limit(1).get(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("連接 Firebase 逾時")), 12000))
+        ]);
         setConnStatus("ok", "✅ 已連接雲端資料庫");
         if (roomCode) listenRoom(roomCode); else render();
-        sweepStaleRooms(); // 背景自動清理長時間沒有動靜的廢棄房間，不阻塞畫面
     } catch (e) {
-        setConnStatus("err", "⚠️ Firebase 設定有誤：" + e.message);
+        db = null;
+        setConnStatus("err", "⚠️ 無法連接雲端資料庫：" + firebaseErrorHint(e));
         render();
     }
 }
@@ -574,33 +628,9 @@ function setConnStatus(cls, text) {
     el.className = cls; el.textContent = text;
 }
 
-// ==================== 自動清理廢棄房間 ====================
-// 沒有後端伺服器，所以無法偵測「關分頁」這種被動離開；改用「距離上次有人互動已經過多久」來判斷房間是否已廢棄。
-// 每個瀏覽器最多每隔 SWEEP_THROTTLE_MS 嘗試掃描一次，避免每次開網頁都去查整個資料庫。
-const STALE_ROOM_MS = 24 * 60 * 60 * 1000;   // 超過 24 小時沒有任何互動，視為廢棄房間
-const SWEEP_THROTTLE_MS = 60 * 60 * 1000;    // 同一瀏覽器每小時最多掃描一次
-const LS_LAST_SWEEP = "kpopDraft_lastSweep";
-
-async function sweepStaleRooms() {
-    try {
-        const lastSweep = parseInt(localStorage.getItem(LS_LAST_SWEEP) || "0");
-        if (Date.now() - lastSweep < SWEEP_THROTTLE_MS) return;
-        localStorage.setItem(LS_LAST_SWEEP, String(Date.now()));
-
-        const cutoff = Date.now() - STALE_ROOM_MS;
-        const snap = await db.collection("kpopDraftRooms").where("lastActivity", "<", cutoff).limit(20).get();
-        if (snap.empty) return;
-        const deletions = [];
-        snap.forEach(doc => {
-            if (doc.id === roomCode) return; // 保險起見，絕不刪除自己目前正在看的房間
-            deletions.push(doc.ref.delete());
-        });
-        await Promise.all(deletions);
-    } catch (e) {
-        // 清理失敗不影響遊戲本身，靜默記錄即可
-        console.warn("自動清理廢棄房間時發生錯誤：", e);
-    }
-}
+// ==================== 廢棄房間清理 ====================
+// 不再讓任何訪客的瀏覽器掃描並刪除其他人的房間。需要自動清理時，請在 Firebase Console
+// 為 kpopDraftRooms 的 expiresAt 欄位設定 Firestore TTL，或由可信任的後端排程處理。
 
 // ==================== Firestore 房間操作 ====================
 function roomRef(code) { return db.collection("kpopDraftRooms").doc(code); }
@@ -627,16 +657,17 @@ function listenRoom(code) {
         setConnStatus("ok", `✅ 已連線房間 ${code}`);
         render();
     }, err => {
-        setConnStatus("err", "⚠️ 連線錯誤：" + err.message);
+        setConnStatus("err", "⚠️ 連線錯誤：" + firebaseErrorHint(err));
     });
 }
 
 async function createRoom(hostName) {
-    const code = genRoomCode();
+    let code = "";
     const data = {
         hostId: clientId,
         createdAt: Date.now(),
         lastActivity: Date.now(), // 最後一次有人互動的時間，用來判斷房間是否已廢棄
+        expiresAt: Date.now() + 24 * 60 * 60 * 1000, // 可供 Firestore TTL 自動清理
         status: "lobby",
         settings: {
             draftMode: "normal", minRounds: 2,
@@ -659,7 +690,18 @@ async function createRoom(hostName) {
         draftBoard: [],
         finishedPlayerIds: []
     };
-    await roomRef(code).set(data);
+    // 使用 create() 而非 set()，避免房號碰撞時覆蓋既有房間；碰撞就換一組房號重試。
+    let created = false;
+    for (let attempt = 0; attempt < 8 && !created; attempt++) {
+        code = genRoomCode();
+        try {
+            await roomRef(code).create(data);
+            created = true;
+        } catch (e) {
+            if (!(e && (e.code === "already-exists" || /already exists/i.test(e.message || "")))) throw e;
+        }
+    }
+    if (!created) throw new Error("房號產生失敗，請再試一次。");
     localStorage.setItem(LS_NAME, hostName);
     roomCode = code;
     const url = new URL(location.href); url.searchParams.set("room", code);
@@ -681,36 +723,45 @@ async function joinRoom(name) {
     });
 }
 
+async function updateRoomInTransaction(mutator) {
+    const ref = roomRef(roomCode);
+    await db.runTransaction(async t => {
+        const snap = await t.get(ref);
+        if (!snap.exists) throw new Error("房間不存在或已關閉。");
+        const current = snap.data();
+        const patch = mutator(current) || {};
+        t.update(ref, { ...patch, lastActivity: Date.now(), expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
+    });
+}
 async function updateSettings(patch) {
-    await roomRef(roomCode).update({ settings: { ...room.settings, ...patch }, lastActivity: Date.now() });
+    await updateRoomInTransaction(current => ({ settings: { ...(current.settings || {}), ...patch } }));
 }
-
 async function saveIdolPool(pool) {
-    await roomRef(roomCode).update({ idolPool: pool, lastActivity: Date.now() });
+    await updateRoomInTransaction(() => ({ idolPool: pool }));
 }
-
 async function saveGroupLogos(logos) {
-    await roomRef(roomCode).update({ groupLogos: logos, lastActivity: Date.now() });
+    await updateRoomInTransaction(() => ({ groupLogos: logos }));
 }
-
 async function shufflePlayers() {
-    const arr = room.players.slice();
-    for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [arr[i], arr[j]] = [arr[j], arr[i]]; }
-    await roomRef(roomCode).update({ players: arr, lastActivity: Date.now() });
+    await updateRoomInTransaction(current => {
+        const arr = (current.players || []).slice();
+        for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [arr[i], arr[j]] = [arr[j], arr[i]]; }
+        return { players: arr };
+    });
 }
-
 async function movePlayerOrder(playerId, direction) {
-    const idx = room.players.findIndex(p => p.id === playerId);
-    if (idx === -1) return;
-    const newIdx = idx + direction;
-    if (newIdx < 0 || newIdx >= room.players.length) return;
-    const arr = room.players.slice();
-    [arr[idx], arr[newIdx]] = [arr[newIdx], arr[idx]];
-    await roomRef(roomCode).update({ players: arr, lastActivity: Date.now() });
+    await updateRoomInTransaction(current => {
+        const arr = (current.players || []).slice();
+        const idx = arr.findIndex(p => p.id === playerId);
+        if (idx === -1) return {};
+        const newIdx = idx + direction;
+        if (newIdx < 0 || newIdx >= arr.length) return {};
+        [arr[idx], arr[newIdx]] = [arr[newIdx], arr[idx]];
+        return { players: arr };
+    });
 }
-
 async function removePlayer(id) {
-    await roomRef(roomCode).update({ players: room.players.filter(p => p.id !== id), lastActivity: Date.now() });
+    await updateRoomInTransaction(current => ({ players: (current.players || []).filter(p => p.id !== id) }));
 }
 
 // ---- 純邏輯（回合順序 / 蛇形選秀），已於本地測試驗證 ----
@@ -1200,17 +1251,19 @@ function renderFirebaseSetup() {
     </div>`;
 }
 function extractConfigObject(raw) {
-    // 允許使用者貼上「整段 const firebaseConfig = {...};」或「只貼花括號內容」
-    // 做法：只取第一個 { 到最後一個 } 之間的內容，去掉前後多餘的宣告語法
-    const start = raw.indexOf("{");
-    const end = raw.lastIndexOf("}");
-    if (start === -1 || end === -1 || end < start) {
-        throw new Error("找不到 { } 物件內容，請確認有複製到完整的 firebaseConfig。");
+    // 只擷取已知字串欄位，不執行使用者貼上的 JavaScript，避免 new Function / eval 風險。
+    const fields = ["apiKey", "authDomain", "projectId", "storageBucket", "messagingSenderId", "appId", "measurementId"];
+    const cfg = {};
+    for (const field of fields) {
+        const re = new RegExp(field + "\\s*:\\s*[\"']([^\"']+)[\"']");
+        const m = raw.match(re);
+        if (m) cfg[field] = m[1];
     }
-    const objText = raw.slice(start, end + 1);
-    return new Function("return (" + objText + ")")();
+    if (!cfg.apiKey || !cfg.projectId) {
+        throw new Error("找不到完整的 apiKey / projectId，請確認有複製到完整的 firebaseConfig。");
+    }
+    return cfg;
 }
-
 function bindFirebaseSetup() {
     document.getElementById("fbSaveBtn").onclick = async () => {
         const raw = document.getElementById("fbConfigInput").value.trim();
@@ -1230,6 +1283,7 @@ function bindFirebaseSetup() {
         btn.disabled = true; btn.textContent = "連線測試中…";
         try {
             initFirebase(cfg);
+            await firebase.auth().signInAnonymously();
             // 實際嘗試連線一次，確認 Firestore 有啟用、規則允許讀取
             await db.collection("kpopDraftRooms").limit(1).get();
             localStorage.setItem(LS_CONFIG, JSON.stringify(cfg));
@@ -1259,7 +1313,7 @@ function renderHome() {
         <h2>🏠 建立新房間</h2>
         <div class="field">
             <label>你的名字</label>
-            <input type="text" id="hostName" placeholder="房主暱稱（限20字）" value="${localStorage.getItem(LS_NAME) || ""}">
+            <input type="text" id="hostName" placeholder="房主暱稱（限20字）" value="${escapeHtml(localStorage.getItem(LS_NAME) || "")}">
         </div>
         <div class="row"><button class="btn btn-primary btn-lg" id="createBtn">建立房間並取得邀請連結</button></div>
         <hr style="border-color:var(--line); margin:22px 0;">
@@ -1272,12 +1326,19 @@ function renderHome() {
 }
 function bindHome() {
     document.getElementById("createBtn").onclick = async () => {
+        const btn = document.getElementById("createBtn");
         const name = (document.getElementById("hostName").value.trim() || "房主").slice(0, 20);
-        await createRoom(name);
+        btn.disabled = true; btn.textContent = "建立房間中…";
+        try {
+            await createRoom(name);
+        } catch (e) {
+            btn.disabled = false; btn.textContent = "建立房間並取得邀請連結";
+            reportAsyncError(e, "建立房間失敗");
+        }
     };
     document.getElementById("joinCodeBtn").onclick = () => {
         const code = document.getElementById("joinCodeInput").value.trim().toUpperCase();
-        if (!code) return;
+        if (!/^[A-Z0-9]{6}$/.test(code)) { alert("請輸入正確的 6 位房號。"); return; }
         roomCode = code;
         const url = new URL(location.href); url.searchParams.set("room", code);
         history.replaceState(null, "", url.toString());
@@ -1288,10 +1349,10 @@ function bindHome() {
 function renderJoin() {
     return `
     <div class="panel panel-narrow">
-        <h2>🎫 加入房間 <span class="code-box">${roomCode}</span></h2>
+        <h2>🎫 加入房間 <span class="code-box">${escapeHtml(roomCode)}</span></h2>
         <div class="field">
             <label>你的名字</label>
-            <input type="text" id="joinName" placeholder="輸入你的暱稱（限20字）" value="${localStorage.getItem(LS_NAME) || ""}">
+            <input type="text" id="joinName" placeholder="輸入你的暱稱（限20字）" value="${escapeHtml(localStorage.getItem(LS_NAME) || "")}">
         </div>
         <div class="row"><button class="btn btn-primary btn-lg" id="joinBtn">加入遊戲</button></div>
     </div>`;
@@ -1333,7 +1394,7 @@ function renderLobbyRulesPreview() {
     return `<div class="panel">
         <div class="rules-banner" style="margin:0;">
             <h3>📢 本場限制規則</h3>
-            ${items.length ? `<ul>${items.map(i => `<li>${i}</li>`).join("")}</ul>` : `<div class="none">本場沒有開啟任何限制</div>`}
+            ${items.length ? `<ul>${items.map(i => `<li>${escapeHtml(i)}</li>`).join("")}</ul>` : `<div class="none">本場沒有開啟任何限制</div>`}
             <p class="hint" style="margin-top:8px;">出生年／出道年／團體的具體隨機結果，會在按下「開始選秀」的當下才決定，屆時會在選秀畫面公告給所有人。</p>
         </div>
     </div>`;
@@ -1344,15 +1405,15 @@ function renderLobby(isHost) {
         <button class="btn btn-danger btn-sm" id="leaveBtn">🚪 退回首頁</button>
     </div>
     <div class="panel">
-        <h2>🛋️ 房間大廳 <span class="code-box">${roomCode}</span></h2>
+        <h2>🛋️ 房間大廳 <span class="code-box">${escapeHtml(roomCode)}</span></h2>
         <div class="link-box">
-            <input type="text" readonly value="${inviteUrl()}" id="inviteLink">
+            <input type="text" readonly value="${escapeHtml(inviteUrl())}" id="inviteLink">
             <button class="btn btn-secondary btn-sm" id="copyLinkBtn">📋 複製邀請連結</button>
         </div>
         <h3>玩家（${room.players.length}）／選秀順位</h3>
         <div>${room.players.map((p, idx) => `<span class="player-chip">
             <span class="badge">#${idx + 1}</span>
-            ${p.name}${p.id === room.hostId ? '<span class="badge badge-host">房主</span>' : ''}
+            ${escapeHtml(p.name)}${p.id === room.hostId ? '<span class="badge badge-host">房主</span>' : ''}
             ${isHost ? `<button class="icon-btn" data-moveup="${p.id}" ${idx === 0 ? "disabled" : ""}>▲</button><button class="icon-btn" data-movedown="${p.id}" ${idx === room.players.length - 1 ? "disabled" : ""}>▼</button>` : ""}
             ${isHost && p.id !== room.hostId ? `<button class="icon-btn" data-remove="${p.id}">移除</button>` : ""}
         </span>`).join("")}</div>
@@ -1375,7 +1436,7 @@ function renderLobby(isHost) {
                     </select>
                 </div>
                 <div class="field"><label>每人至少選幾人才能結束</label>
-                    <input type="number" id="minRoundsInput" min="1" value="${room.settings.minRounds}" style="width:90px" ${dis}>
+                    <input type="number" id="minRoundsInput" min="1" value="${escapeHtml(room.settings.minRounds)}" style="width:90px" ${dis}>
                 </div>
                 ${isHost ? `<div class="field"><label>&nbsp;</label><button class="btn btn-ghost btn-sm" id="shuffleBtn">🔀 隨機排序玩家</button></div>` : ""}
             </div>
@@ -1436,12 +1497,12 @@ function renderLobby(isHost) {
                     </select>
                     <div class="row" id="banHostRandomBox" style="margin-top:8px; ${room.settings.banRuleType === "hostRandom" ? "" : "display:none"}">
                         <div class="field"><label>隨機禁用幾個團體（1~10）</label>
-                            <input type="number" id="banCountInput" min="1" max="10" value="${room.settings.banCount || 3}" style="width:80px" ${dis}>
+                            <input type="number" id="banCountInput" min="1" max="10" value="${escapeHtml(room.settings.banCount || 3)}" style="width:80px" ${dis}>
                         </div>
                     </div>
                     <div id="banHostPickBox" style="margin-top:8px; ${room.settings.banRuleType === "hostPick" ? "" : "display:none"}">
                         <p class="hint">請勾選要禁用的團體，最少1個、最多10個。</p>
-                        <div class="group-grid" id="banHostPickGrid">${Array.from(new Set(room.idolPool.flatMap(i => idolGroups(i)))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" })).map(g => `<label class="inline" style="background:#2a2a3a; border-radius:8px; padding:6px 8px;"><input type="checkbox" class="banHostPickChk" value="${g}" ${(room.settings.banHostPicks || []).includes(g) ? "checked" : ""} ${dis}> ${g}</label>`).join("")}</div>
+                        <div class="group-grid" id="banHostPickGrid">${Array.from(new Set(room.idolPool.flatMap(i => idolGroups(i)))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" })).map(g => `<label class="inline" style="background:#2a2a3a; border-radius:8px; padding:6px 8px;"><input type="checkbox" class="banHostPickChk" value="${escapeHtml(g)}" ${(room.settings.banHostPicks || []).includes(g) ? "checked" : ""} ${dis}> ${escapeHtml(g)}</label>`).join("")}</div>
                     </div>
                     <div class="row" id="banPhaseTypeBox" style="margin-top:8px; ${room.settings.banRuleType === "banPhase" ? "" : "display:none"}">
                         <div class="field"><label>禁用方式</label>
@@ -1504,8 +1565,8 @@ function renderGroupLogoEditor(isHost) {
     const allGroups = Array.from(new Set(room.idolPool.flatMap(i => idolGroups(i)))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
     let rows = allGroups.map(g => `
         <tr>
-            <td>${g}</td>
-            <td><input type="text" data-logogroup="${g}" value="${(logos[g] || "").replace(/"/g, "&quot;")}" placeholder="圖片網址" ${dis}></td>
+            <td>${escapeHtml(g)}</td>
+            <td><input type="text" data-logogroup="${escapeHtml(g)}" value="${escapeHtml(logos[g] || "")}" placeholder="圖片網址" ${dis}></td>
         </tr>`).join("");
     return `<div style="max-height:280px; overflow:auto;">
         <table class="editor"><tr><th>團體</th><th>圖片網址</th></tr>${rows}</table>
@@ -1517,12 +1578,12 @@ function renderIdolEditorTable(isHost) {
     const dis = isHost ? "" : "disabled";
     let rows = room.idolPool.map((i, idx) => `
         <tr>
-            <td>${i.name}</td>
-            <td>${i.group}</td>
-            <td><input type="text" data-idx="${idx}" data-field="birthYear" value="${i.birthYear || ""}" ${dis}></td>
-            <td><input type="text" data-idx="${idx}" data-field="debutYear" value="${i.debutYear || ""}" ${dis}></td>
-            <td><input type="text" data-idx="${idx}" data-field="nationality" value="${i.nationality || ""}" ${dis}></td>
-            <td><input type="text" data-idx="${idx}" data-field="imageUrl" value="${(i.imageUrl || "").replace(/"/g, "&quot;")}" placeholder="圖片網址" ${dis}></td>
+            <td>${escapeHtml(i.name)}</td>
+            <td>${escapeHtml(i.group)}</td>
+            <td><input type="text" data-idx="${idx}" data-field="birthYear" value="${escapeHtml(i.birthYear || "")}" ${dis}></td>
+            <td><input type="text" data-idx="${idx}" data-field="debutYear" value="${escapeHtml(i.debutYear || "")}" ${dis}></td>
+            <td><input type="text" data-idx="${idx}" data-field="nationality" value="${escapeHtml(i.nationality || "")}" ${dis}></td>
+            <td><input type="text" data-idx="${idx}" data-field="imageUrl" value="${escapeHtml(i.imageUrl || "")}" placeholder="圖片網址" ${dis}></td>
             <td>${isHost ? `<button class="icon-btn" data-delidol="${idx}">刪除</button>` : ""}</td>
         </tr>`).join("");
     return `<div style="max-height:340px; overflow:auto;">
@@ -1686,12 +1747,12 @@ function renderBanPhase(isHost) {
         const curBanPlayerId = getBanCurrentPlayerId(bp);
         const curBanPlayer = room.players.find(p => p.id === curBanPlayerId);
         html += `<p class="hint">依照選秀順位輪流禁用，每人禁1團，禁的過程大家都看得到。</p>`;
-        html += `<h3><span class="turn-highlight">${curBanPlayer ? curBanPlayer.name + " 禁用中..." : "禁用完成"}</span></h3>`;
-        html += `<div style="margin:10px 0;"><b>已禁用：</b>${bannedSoFar.length ? bannedSoFar.join("、") : "（尚無）"}</div>`;
+        html += `<h3><span class="turn-highlight">${curBanPlayer ? escapeHtml(curBanPlayer.name) + " 禁用中..." : "禁用完成"}</span></h3>`;
+        html += `<div style="margin:10px 0;"><b>已禁用：</b>${bannedSoFar.length ? escapeHtml(bannedSoFar.join("、")) : "（尚無）"}</div>`;
     } else {
         html += `<p class="hint">所有人同時各自選1團禁用，選的時候看不到別人選了什麼，全部人選完才會一起公開。</p>`;
         html += `<div style="margin:10px 0;"><b>目前已有 ${bannedSoFar.length} / ${room.players.length} 人完成選擇</b></div>`;
-        html += myBan ? `<div class="pending">你已選擇禁用：${myBan}，等待其他人…</div>` : "";
+        html += myBan ? `<div class="pending">你已選擇禁用：${escapeHtml(myBan)}，等待其他人…</div>` : "";
     }
 
     const canAct = !myBan && (bp.type === "simultaneous" || getBanCurrentPlayerId(bp) === clientId);
@@ -1700,8 +1761,8 @@ function renderBanPhase(isHost) {
     html += `<div class="group-grid" style="margin-top:14px;">`;
     allGroups.forEach(g => {
         const disabled = !canAct || visibleBanned.includes(g);
-        html += `<button class="group-btn ${visibleBanned.includes(g) ? "taken" : ""}" data-banselect="${g}" ${disabled ? "disabled" : ""}>
-            <span class="gb-name">${g}</span>
+        html += `<button class="group-btn ${visibleBanned.includes(g) ? "taken" : ""}" data-banselect="${escapeHtml(g)}" ${disabled ? "disabled" : ""}>
+            <span class="gb-name">${escapeHtml(g)}</span>
         </button>`;
     });
     html += `</div></div>`;
@@ -1737,17 +1798,17 @@ function renderRulesBanner() {
     const items = [];
 
     if (s.birthRuleType !== "none") {
-        if (rr.bannedBirthYears.length) items.push(`🚫 出生年 <b>${rr.bannedBirthYears.join("、")}</b> 不能選`);
+        if (rr.bannedBirthYears.length) items.push(`🚫 出生年 <b>${escapeHtml(rr.bannedBirthYears.join("、"))}</b> 不能選`);
         else items.push(`🚫 出生年限制已開啟，但資料庫無資料`);
     }
     if (s.debutRuleType !== "none") {
-        if (rr.bannedDebutYears.length) items.push(`🚫 出道年 <b>${rr.bannedDebutYears.join("、")}</b> 不能選`);
+        if (rr.bannedDebutYears.length) items.push(`🚫 出道年 <b>${escapeHtml(rr.bannedDebutYears.join("、"))}</b> 不能選`);
         else items.push(`🚫 出道年限制已開啟，但資料庫無資料`);
     }
     if (s.banRuleType !== "none") {
         if (rr.bannedGroups.length) {
             const hasSolo = rr.bannedGroups.includes("SOLO");
-            items.push(`🚫 團體 <b>${rr.bannedGroups.join("、")}</b> 不能選${hasSolo ? "（含SOLO）" : ""}`);
+            items.push(`🚫 團體 <b>${escapeHtml(rr.bannedGroups.join("、"))}</b> 不能選${hasSolo ? "（含SOLO）" : ""}`);
         } else {
             items.push(`🚫 團體限制已開啟，但資料庫無資料`);
         }
@@ -1772,8 +1833,7 @@ function idolTooltip(idol) {
 }
 
 function idolHoverAttrs(idol) {
-    const esc = s => String(s || "").replace(/"/g, "&quot;");
-    return `data-idol-hover="1" data-hover-name="${esc(idol.name)}" data-hover-group="${esc(idol.group)}" data-hover-birth="${esc(idol.birthYear || "未知")}" data-hover-debut="${esc(idol.debutYear || "未知")}" data-hover-nat="${esc(idol.nationality || "未知")}" data-hover-img="${esc(idol.imageUrl || "")}"`;
+    return `data-idol-hover="1" data-hover-name="${escapeHtml(idol.name)}" data-hover-group="${escapeHtml(idol.group)}" data-hover-birth="${escapeHtml(idol.birthYear || "未知")}" data-hover-debut="${escapeHtml(idol.debutYear || "未知")}" data-hover-nat="${escapeHtml(idol.nationality || "未知")}" data-hover-img="${escapeHtml(safeImageUrl(idol.imageUrl || ""))}"`;
 }
 
 // 依文字長度估算合適字級，避免長名字超出按鈕範圍；短文字維持最大字級，長文字按比例縮小到最小字級為止
@@ -1792,7 +1852,7 @@ function renderMemberGridHtml(members, myTurn) {
         const disabled = taken || restricted || !myTurn;
         const cls = taken ? "taken" : (restricted ? "restricted" : "");
         const memberFontSize = fitTextFontSize(idol.name, 13, 9, 8);
-        html += `<button class="idol-btn ${cls}" style="font-size:${memberFontSize}px;" ${idolHoverAttrs(idol)} data-pick="${idol.name}|${idol.group}" ${disabled ? "disabled" : ""}>${idol.name}</button>`;
+        html += `<button class="idol-btn ${cls}" style="font-size:${memberFontSize}px;" ${idolHoverAttrs(idol)} data-pick="${escapeHtml(idol.name)}|${escapeHtml(idol.group)}" ${disabled ? "disabled" : ""}>${escapeHtml(idol.name)}</button>`;
     });
     html += `</div>`;
     return html;
@@ -1805,14 +1865,14 @@ function renderGroupDrawUI() {
     const cur = room.players.find(p => p.id === curId);
 
     if (!myTurn) {
-        html += `<div class="hint" style="padding:20px 0; text-align:center;">${cur ? `等待 ${cur.name} 抽團中…` : "等待中…"}</div>`;
+        html += `<div class="hint" style="padding:20px 0; text-align:center;">${cur ? `等待 ${escapeHtml(cur.name)} 抽團中…` : "等待中…"}</div>`;
         return html;
     }
 
     if (localChosenGroupForDraw) {
         const members = room.idolPool.filter(i => idolGroups(i).includes(localChosenGroupForDraw));
         html += `<div class="row" style="justify-content:space-between; align-items:center;">
-            <div><b>已選擇團體：</b><span class="turn-highlight" style="font-size:1.05em;">${localChosenGroupForDraw}</span></div>
+            <div><b>已選擇團體：</b><span class="turn-highlight" style="font-size:1.05em;">${escapeHtml(localChosenGroupForDraw)}</span></div>
         </div>`;
         html += `<p class="hint">請從下方點選要指名的成員。</p>`;
         html += renderMemberGridHtml(members, myTurn);
@@ -1831,13 +1891,13 @@ function renderGroupDrawUI() {
     html += `<p class="hint">從下面 3 個團體中選 1 個，再從該團挑選要指名的成員。</p>`;
     html += `<div class="group-draw-grid">`;
     draw.groups.forEach((g, idx) => {
-        const logo = (room.groupLogos && room.groupLogos[g]) || "";
+        const logo = safeImageUrl((room.groupLogos && room.groupLogos[g]) || "");
         const logoHtml = logo
-            ? `<img class="gdc-img" src="${logo}" alt="${g}" onerror="this.outerHTML='<div class=&quot;gdc-noimg&quot;>尚無圖片</div>'">`
+            ? `<img class="gdc-img" src="${escapeHtml(logo)}" alt="${escapeHtml(g)}" onerror="this.outerHTML='<div class=&quot;gdc-noimg&quot;>尚無圖片</div>'">`
             : `<div class="gdc-noimg">尚無圖片</div>`;
         html += `<div class="group-draw-card">
             ${logoHtml}
-            <div class="gdc-name">${g}</div>
+            <div class="gdc-name">${escapeHtml(g)}</div>
             <button class="btn btn-primary btn-sm" data-drawchoose="${idx}">選這團</button>
             <button class="icon-btn" data-drawreroll="${idx}" ${rerollsLeft > 0 ? "" : "disabled"}>🔄 重抽這張</button>
         </div>`;
@@ -1851,7 +1911,7 @@ function renderIdolPoolHtml() {
     if (room.settings.pickMode === "randomGroup") return renderGroupDrawUI();
     let html = "<h2 style=\"font-size:18px;\">🎤 偶像選秀池</h2>";
     html += `<div class="row" style="margin-bottom:8px;">
-        <input type="text" id="idolSearchInput" placeholder="搜尋 名字(團名)" value="${idolSearchQuery.replace(/"/g, "&quot;")}" style="flex:1; min-width:180px; font-size:13px; padding:7px 10px;">
+        <input type="text" id="idolSearchInput" placeholder="搜尋 名字(團名)" value="${escapeHtml(idolSearchQuery)}" style="flex:1; min-width:180px; font-size:13px; padding:7px 10px;">
     </div>`;
     const myTurn = getCurrentPlayerId(room.draftBoard) === clientId && room.status === "playing" && !localPendingPick && !isRevealActive();
     const query = idolSearchQuery.trim().toLowerCase();
@@ -1878,8 +1938,8 @@ function renderIdolPoolHtml() {
         );
         const stateCls = allTaken ? "taken" : (allRestricted ? "restricted" : "");
         const groupFontSize = fitTextFontSize(g, 15, 9, 8);
-        html += `<button class="group-btn ${isExpanded ? "expanded" : ""} ${stateCls}" data-togglegroup="${g}">
-            <span class="gb-name" style="font-size:${groupFontSize}px;">${g}</span>
+        html += `<button class="group-btn ${isExpanded ? "expanded" : ""} ${stateCls}" data-togglegroup="${escapeHtml(g)}">
+            <span class="gb-name" style="font-size:${groupFontSize}px;">${escapeHtml(g)}</span>
             <span class="gb-count">(${members.length})</span>
         </button>`;
     });
@@ -1905,13 +1965,13 @@ function renderDraftAreaHtml() {
         html += `<h3><span class="turn-highlight">🎉 所有玩家已結束指名！</span></h3>`;
     } else if (reveal) {
         const rv = room.lastReveal;
-        html += `<h3><span class="turn-highlight">🎉 ${rv.playerName} 選擇了 ${rv.idolName} (${rv.idolGroup})！</span></h3>`;
+        html += `<h3><span class="turn-highlight">🎉 ${escapeHtml(rv.playerName)} 選擇了 ${escapeHtml(rv.idolName)} (${escapeHtml(rv.idolGroup)})！</span></h3>`;
         html += `<div style="color:#aaa;">即將進行下一位…</div>`;
     } else {
         const roundLabel = pos ? `${pos.round}-${pos.position}輪 ` : "";
-        html += `<h3>本輪選擇：<span class="turn-highlight">${roundLabel}${cur ? cur.name : "—"} 選擇中...</span>${curId === clientId ? "（你）" : ""}</h3>`;
+        html += `<h3>本輪選擇：<span class="turn-highlight">${roundLabel}${cur ? escapeHtml(cur.name) : "—"} 選擇中...</span>${curId === clientId ? "（你）" : ""}</h3>`;
         if (localPendingPick && myTurn) {
-            html += `<div class="pending">已選擇：${localPendingPick.name} (${localPendingPick.group})<br><br>
+            html += `<div class="pending">已選擇：${escapeHtml(localPendingPick.name)} (${escapeHtml(localPendingPick.group)})<br><br>
             <button class="btn btn-success btn-sm" id="confirmPickBtn">✅ 確定放入表格</button>
             <button class="btn btn-danger btn-sm" id="cancelPickBtn">❌ 取消</button></div>`;
         } else if (myTurn) {
@@ -1938,7 +1998,7 @@ function renderPlayerExportButtons() {
     let html = `<div style="margin-top:14px;"><h4 style="margin:0 0 8px; color:#ccc; font-size:14px;">📤 個人選秀結果匯出</h4><div class="row">`;
     room.players.forEach(p => {
         const has = p.team.length > 0;
-        html += `<button class="btn btn-ghost btn-sm" data-exportplayer="${p.id}" ${has ? "" : "disabled"} title="${has ? "" : "尚未選任何人"}">📤 匯出 ${p.name} 的結果</button>`;
+        html += `<button class="btn btn-ghost btn-sm" data-exportplayer="${p.id}" ${has ? "" : "disabled"} title="${has ? "" : "尚未選任何人"}">📤 匯出 ${escapeHtml(p.name)} 的結果</button>`;
     });
     html += `</div></div>`;
     return html;
@@ -1982,7 +2042,7 @@ function renderDraftBoardHtml() {
     <div style="overflow-x:auto;">
     <table style="width:auto; max-width:${tableMaxWidth}px; min-width:100%; font-size:${fontPx}px;">
     <tr><th style="width:60px;">輪次</th>`;
-    room.players.forEach(p => html += `<th class="player-th" style="width:${colWidthPx}px;">${p.name}</th>`);
+    room.players.forEach(p => html += `<th class="player-th" style="width:${colWidthPx}px;">${escapeHtml(p.name)}</th>`);
     html += `</tr>`;
     room.draftBoard.forEach((round, roundIdx) => {
         html += `<tr><td><b>${roundIdx + 1}</b></td>`;
@@ -1993,7 +2053,7 @@ function renderDraftBoardHtml() {
             if (val === "FINISHED") html += `<td class="finished-tag">已結束指名</td>`;
             else if (val) {
                 const idol = findIdolByLabel(val);
-                html += idol ? `<td title="${idolTooltip(idol)}">${val}</td>` : `<td>${val}</td>`;
+                html += idol ? `<td title="${escapeHtml(idolTooltip(idol))}">${escapeHtml(val)}</td>` : `<td>${escapeHtml(val)}</td>`;
             }
             else if (isCurrentCell) html += `<td class="cell-current">選擇中</td>`;
             else if (isNextCell) html += `<td class="cell-next">下一順位</td>`;
@@ -2330,15 +2390,16 @@ async function leaveRoom() {
         const debut = el.dataset.hoverDebut || "未知";
         const nat = el.dataset.hoverNat || "未知";
         const img = el.dataset.hoverImg || "";
-        const imgHtml = img
-            ? `<img class="ihc-img" src="${img}" alt="${name}" onerror="this.outerHTML='<div class=&quot;ihc-noimg&quot;>尚無圖片</div>'">`
+        const safeImg = safeImageUrl(img);
+        const imgHtml = safeImg
+            ? `<img class="ihc-img" src="${escapeHtml(safeImg)}" alt="${escapeHtml(name)}" onerror="this.outerHTML='<div class=&quot;ihc-noimg&quot;>尚無圖片</div>'">`
             : `<div class="ihc-noimg">尚無圖片</div>`;
         card.innerHTML = `<ul class="ihc-list">
-            <li>${name}</li>
-            <li>所屬團體：${group}</li>
-            <li>國籍：${nat}</li>
-            <li>出生年：${birth}</li>
-            <li>出道年：${debut}</li>
+            <li>${escapeHtml(name)}</li>
+            <li>所屬團體：${escapeHtml(group)}</li>
+            <li>國籍：${escapeHtml(nat)}</li>
+            <li>出生年：${escapeHtml(birth)}</li>
+            <li>出道年：${escapeHtml(debut)}</li>
         </ul>${imgHtml}`;
     }
 

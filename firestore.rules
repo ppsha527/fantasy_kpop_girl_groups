@@ -1,0 +1,45 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function validRoomCreate() {
+      return signedIn()
+        && request.resource.data.hostId == request.auth.uid
+        && request.resource.data.createdAt is number
+        && request.resource.data.lastActivity is number
+        && request.resource.data.status == 'lobby'
+        && request.resource.data.players is list
+        && request.resource.data.players.size() == 1
+        && request.resource.data.players[0].id == request.auth.uid
+        && request.resource.data.idolPool is list
+        && request.resource.data.draftBoard is list;
+    }
+
+    function validRoomUpdate() {
+      return signedIn()
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.lastActivity is number
+        && request.resource.data.players is list
+        && request.resource.data.players.size() >= 1
+        && request.resource.data.players.size() <= 50
+        && request.resource.data.idolPool is list
+        && request.resource.data.draftBoard is list;
+    }
+
+    match /kpopDraftRooms/{roomId} {
+      allow get, list: if signedIn();
+      allow create: if roomId.matches('^[A-Z0-9]{6}$') && validRoomCreate();
+      allow update: if validRoomUpdate();
+      allow delete: if signedIn() && resource.data.hostId == request.auth.uid;
+    }
+
+    // Deny every other collection by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
