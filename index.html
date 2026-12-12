@@ -690,12 +690,22 @@ async function createRoom(hostName) {
         draftBoard: [],
         finishedPlayerIds: []
     };
-    // 使用 create() 而非 set()，避免房號碰撞時覆蓋既有房間；碰撞就換一組房號重試。
+    // Web compat SDK 的 DocumentReference 沒有 create()；改用 transaction 先確認房號不存在再寫入，
+    // 避免房號碰撞時覆蓋既有房間，碰撞就換一組房號重試。
     let created = false;
     for (let attempt = 0; attempt < 8 && !created; attempt++) {
         code = genRoomCode();
         try {
-            await roomRef(code).create(data);
+            await db.runTransaction(async t => {
+                const ref = roomRef(code);
+                const snap = await t.get(ref);
+                if (snap.exists) {
+                    const err = new Error("Room code already exists");
+                    err.code = "already-exists";
+                    throw err;
+                }
+                t.set(ref, data);
+            });
             created = true;
         } catch (e) {
             if (!(e && (e.code === "already-exists" || /already exists/i.test(e.message || "")))) throw e;
