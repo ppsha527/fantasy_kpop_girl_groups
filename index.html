@@ -1140,7 +1140,8 @@ async function generateGroupDraw() {
             const r = snap.data();
             if (r.status !== "playing") return;
             if (getCurrentPlayerId(r.draftBoard) !== clientId) return;
-            if (r.currentGroupDraw) return; // 已經有人產生過了
+            if (r.currentGroupDraw && r.currentGroupDraw.forPlayerId === clientId) return; // 已經產生過了
+            // 若是上一手的舊抽卡（forPlayerId 不是自己），視為過期，直接產生新的
             const pool = eligibleGroupsForPlayer(clientId, r);
             if (pool.length === 0) return; // 沒有任何團體可抽，畫面會顯示提示
             const count = Math.min(3, pool.length);
@@ -1150,15 +1151,26 @@ async function generateGroupDraw() {
         groupDrawRetryCount = 0;
     } catch (e) {
         // 交易失敗（例如同時寫入衝突）時自動重試，避免畫面一直停在「正在抽選團體…」
-        if (groupDrawRetryCount < 5) {
-            groupDrawRetryCount++;
-            setTimeout(() => { if (room && room.status === "playing" && !room.currentGroupDraw) generateGroupDraw(); }, 1500);
-        } else {
-            console.warn("產生抽團結果失敗", e);
-        }
+        groupDrawRetryCount++;
+        setTimeout(() => { if (room && room.status === "playing" && (!room.currentGroupDraw || room.currentGroupDraw.forPlayerId !== clientId)) generateGroupDraw(); }, 1500);
+        if (groupDrawRetryCount > 5) console.warn("產生抽團結果失敗，持續重試中", e);
     } finally {
         groupDrawRequestInFlight = false;
     }
+}
+
+
+// 抽團看門狗：只要輪到自己卻還沒有抽卡結果，就每 3 秒重試一次，避免卡在「正在抽選團體…」
+let groupDrawWatchdog = null;
+function ensureGroupDrawWatchdog() {
+    if (groupDrawWatchdog) return;
+    groupDrawWatchdog = setInterval(() => {
+        const need = room && room.status === "playing" && room.settings && room.settings.pickMode === "randomGroup"
+            && getCurrentPlayerId(room.draftBoard) === clientId && !localChosenGroupForDraw
+            && (!room.currentGroupDraw || room.currentGroupDraw.forPlayerId !== clientId);
+        if (need) generateGroupDraw();
+        else if (!room || room.status !== "playing") { clearInterval(groupDrawWatchdog); groupDrawWatchdog = null; }
+    }, 3000);
 }
 
 async function rerollGroupCard(index) {
@@ -1818,11 +1830,37 @@ function renderBanPhase(isHost) {
     return html;
 }
 
+
+// 自訂確認對話框（取代瀏覽器原生 confirm，避免在某些環境被自動取消導致按鈕看似無反應）
+function showConfirm(message) {
+    return new Promise(resolve => {
+        let overlay = document.getElementById("confirmOverlay");
+        if (!overlay) {
+            overlay = document.createElement("div");
+            overlay.id = "confirmOverlay";
+            overlay.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:400;padding:16px;";
+            overlay.innerHTML = `<div style="background:#1e1e2e;border:1px solid #34344a;border-radius:14px;padding:20px;max-width:420px;width:100%;">
+                <p id="confirmMsg" style="line-height:1.7;margin:0 0 16px;"></p>
+                <div style="display:flex;gap:10px;justify-content:flex-end;">
+                    <button class="btn btn-secondary btn-sm" id="confirmCancelBtn">取消</button>
+                    <button class="btn btn-danger btn-sm" id="confirmOkBtn">確定</button>
+                </div></div>`;
+            document.body.appendChild(overlay);
+        }
+        document.getElementById("confirmMsg").textContent = message;
+        overlay.style.display = "flex";
+        const done = v => { overlay.style.display = "none"; resolve(v); };
+        document.getElementById("confirmOkBtn").onclick = () => done(true);
+        document.getElementById("confirmCancelBtn").onclick = () => done(false);
+        overlay.onclick = e => { if (e.target === overlay) done(false); };
+    });
+}
+
 function bindBanPhase() {
     document.getElementById("leaveBtn")?.addEventListener("click", leaveRoom);
-    document.querySelectorAll("[data-banselect]").forEach(b => b.addEventListener("click", () => {
+    document.querySelectorAll("[data-banselect]").forEach(b => b.addEventListener("click", async () => {
         if (b.disabled) return;
-        if (!confirm(`確定要禁用「${b.dataset.banselect}」嗎？這個動作不能反悔。`)) return;
+        if (!(await showConfirm(`確定要禁用「${b.dataset.banselect}」嗎？這個動作不能反悔。`))) return;
         submitBan(b.dataset.banselect);
     }));
 }
@@ -1930,8 +1968,9 @@ function renderGroupDrawUI() {
 
     const draw = room.currentGroupDraw;
     if (!draw || draw.forPlayerId !== clientId) {
-        html += `<div class="hint" style="padding:20px 0; text-align:center;">正在抽選團體…</div>`;
+        html += `<div class="hint" style="padding:20px 0; text-align:center;">正在抽選團體…<br><button class="btn btn-secondary btn-sm" id="retryDrawBtn" style="margin-top:10px;">🔄 重新抽選</button></div>`;
         generateGroupDraw();
+        ensureGroupDrawWatchdog();
         return html;
     }
 
@@ -2142,6 +2181,7 @@ function bindGame(isHost) {
     document.querySelectorAll("[data-drawreroll]").forEach(b => b.onclick = () => {
         rerollGroupCard(parseInt(b.dataset.drawreroll));
     });
+    document.getElementById("retryDrawBtn")?.addEventListener("click", () => { groupDrawRetryCount = 0; generateGroupDraw(); });
     document.getElementById("confirmPickBtn")?.addEventListener("click", confirmPick);
     document.getElementById("cancelPickBtn")?.addEventListener("click", cancelPick);
     document.getElementById("finishTurnBtn")?.addEventListener("click", finishTurn);
@@ -2366,7 +2406,7 @@ async function leaveRoom() {
         // 選秀中房主退出：不是真的離開房間，而是把整場重置回準備房間，
         // 所有人（包含房主自己）都留在房間裡、一起回到大廳，剛才的選秀進度會被清空
         const msg = "退出選秀後，房間會重置回準備房間，所有人（包含你）都會回到大廳重新設定，剛才的選秀進度會被清空。確定要退出嗎？";
-        if (!confirm(msg)) return;
+        if (!(await showConfirm(msg))) return;
         await db.runTransaction(async t => {
             const ref = roomRef(roomCode);
             const snap = await t.get(ref);
@@ -2392,7 +2432,7 @@ async function leaveRoom() {
     const msg = amHost
         ? "確定要退出嗎？退出後房主身分會轉移給下一位玩家，房間仍會保留，之後可以用同一個邀請連結或房號重新加入。"
         : "確定要退出這場遊戲嗎？退出後你會離開房間，其他玩家不受影響會繼續遊戲。";
-    if (!confirm(msg)) return;
+    if (!(await showConfirm(msg))) return;
 
     await db.runTransaction(async t => {
         const ref = roomRef(roomCode);
